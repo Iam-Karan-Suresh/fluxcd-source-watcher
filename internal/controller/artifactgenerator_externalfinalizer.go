@@ -143,7 +143,7 @@ func (r *ArtifactGeneratorReconciler) namespaceExternallyFinalized(ctx context.C
 	}
 
 	if _, err := parseExternalFinalizerRef(value); err != nil {
-		return nil, false, fmt.Errorf("invalid %q annotation on namespace %q: %w",
+		return ns, false, fmt.Errorf("invalid %q annotation on namespace %q: %w",
 			swapi.ExternalFinalizerAnnotation, name, err)
 	}
 

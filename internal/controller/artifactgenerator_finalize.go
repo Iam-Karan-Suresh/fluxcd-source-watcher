@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	gotkmeta "github.com/fluxcd/pkg/apis/meta"
@@ -97,14 +98,14 @@ func (r *ArtifactGeneratorReconciler) finalizeReferences(ctx context.Context,
 				log.Info("Skipping managed namespace deletion, no ServiceAccount configured", "namespace", ref.Name)
 				continue
 			}
-			if err := r.deleteNamespace(ctx, ref.Name, auth); err != nil {
+			if err := r.deleteNamespace(ctx, obj, ref.Name, auth); err != nil {
 				log.Error(err, "Failed to delete Namespace, will retry", "namespace", ref.Name)
 				survivors = append(survivors, ref)
 			}
 			continue
 		}
 
-		if err := r.finalizeExternalArtifact(ctx, ref, auth); err != nil {
+		if err := r.finalizeExternalArtifact(ctx, obj, ref, auth); err != nil {
 			log.Error(err, "Failed to delete ExternalArtifact, will retry",
 				"artifact", fmt.Sprintf("%s/%s/%s", sourcev1.ExternalArtifactKind, ref.Namespace, ref.Name))
 			survivors = append(survivors, ref)
@@ -115,12 +116,33 @@ func (r *ArtifactGeneratorReconciler) finalizeReferences(ctx context.Context,
 
 // finalizeExternalArtifact deletes the ExternalArtifact referenced in the
 // provided entry, along with its associated artifact in the storage backend.
+// If another ArtifactGenerator has taken ownership of the ExternalArtifact,
+// deletion of both the cluster object and its stored artifact is skipped.
 // It returns an error when the deletion was not confirmed by the API server.
-func (r *ArtifactGeneratorReconciler) finalizeExternalArtifact(ctx context.Context, ref swapi.InventoryEntry, auth *accessChecker) error {
+func (r *ArtifactGeneratorReconciler) finalizeExternalArtifact(ctx context.Context,
+	obj *swapi.ArtifactGenerator,
+	ref swapi.InventoryEntry,
+	auth *accessChecker) error {
 	log := ctrl.LoggerFrom(ctx)
 
-	if err := auth.ensureExternalArtifactVerb(ctx, ref.Namespace, "delete", ""); err != nil {
+	if err := auth.ensureExternalArtifactVerb(ctx, ref.Namespace, "get", ""); err != nil {
 		return err
+	}
+
+	existing := &sourcev1.ExternalArtifact{}
+	err := r.reader().Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, existing)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get ExternalArtifact: %w", err)
+	}
+	if err == nil {
+		if owner := existing.Labels[swapi.ArtifactGeneratorLabel]; owner != "" && owner != string(obj.GetUID()) {
+			log.Info(fmt.Sprintf("Skipping %s/%s/%s deletion, owned by another ArtifactGenerator",
+				sourcev1.ExternalArtifactKind, ref.Namespace, ref.Name), "owner", owner)
+			return nil
+		}
+		if err := auth.ensureExternalArtifactVerb(ctx, ref.Namespace, "delete", ""); err != nil {
+			return err
+		}
 	}
 
 	// Delete from storage.
@@ -130,6 +152,10 @@ func (r *ArtifactGeneratorReconciler) finalizeExternalArtifact(ctx context.Conte
 		retErr = fmt.Errorf("failed to delete artifact from storage: %w", err)
 	} else if rmDir != "" {
 		log.Info(fmt.Sprintf("%s/%s/%s deleted from storage", sourcev1.ExternalArtifactKind, ref.Namespace, ref.Name), "path", rmDir)
+	}
+
+	if apierrors.IsNotFound(err) {
+		return retErr
 	}
 
 	// Delete from cluster.

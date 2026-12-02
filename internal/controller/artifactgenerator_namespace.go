@@ -836,11 +836,12 @@ func namespaceIfNotPresent(expectedLabels, expectedAnnotations map[string]string
 		matchesNamespaceMetadata(ns.Labels, ns.Annotations, swapi.SSAAnnotation, swapi.IfNotPresentValue)
 }
 
-// deleteNamespace deletes a managed namespace unless the namespace matches the
-// delete exclusion annotations ('prune=disabled', 'reconcile=disabled' or
+// deleteNamespace deletes a managed namespace unless it is owned by another
+// ArtifactGenerator, delegates finalization to an external object, or matches
+// the delete exclusion annotations ('prune=disabled', 'reconcile=disabled' or
 // 'ssa=Ignore'). It returns an error when the deletion was not confirmed by
 // the API server.
-func (r *ArtifactGeneratorReconciler) deleteNamespace(ctx context.Context, name string, auth *accessChecker) error {
+func (r *ArtifactGeneratorReconciler) deleteNamespace(ctx context.Context, obj *swapi.ArtifactGenerator, name string, auth *accessChecker) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	if err := auth.ensureNamespaceVerb(ctx, "get"); err != nil {
@@ -852,6 +853,13 @@ func (r *ArtifactGeneratorReconciler) deleteNamespace(ctx context.Context, name 
 	// tracking the namespace, so that the external finalizer can perform the
 	// ordered garbage collection.
 	existing, externallyFinalized, err := r.namespaceExternallyFinalized(ctx, name)
+	if existing != nil {
+		if owner := existing.Labels[swapi.ArtifactGeneratorLabel]; owner != "" && owner != string(obj.GetUID()) {
+			log.Info("Skipping managed namespace deletion, owned by another ArtifactGenerator",
+				"namespace", name, "owner", owner)
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}

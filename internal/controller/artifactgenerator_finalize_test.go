@@ -96,12 +96,15 @@ func TestArtifactGeneratorReconciler_FinalizeReferencesSurvivors(t *testing.T) {
 	ctx := context.Background()
 
 	// A client whose Delete always fails, simulating an apiserver rejection
-	// such as RBAC or an admission webhook. The namespace must exist in the
-	// fake cluster, otherwise the server-side apply delete treats it as
-	// already deleted.
+	// such as RBAC or an admission webhook. Both objects must exist in the
+	// fake cluster, otherwise missing objects are treated as already deleted.
 	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "tenant", errors.New("forbidden"))
 	kubeClient := fake.NewClientBuilder().
-		WithObjects(&corev1.Namespace{Name: "tenant"}).
+		WithScheme(NewTestScheme()).
+		WithObjects(
+			&corev1.Namespace{Name: "tenant"},
+			&sourcev1.ExternalArtifact{Name: "ea", Namespace: "tenant"},
+		).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				return forbidden
@@ -147,6 +150,41 @@ func TestArtifactGeneratorReconciler_FinalizeReferencesSurvivors(t *testing.T) {
 	noPrune := obj.DeepCopy()
 	noPrune.Spec.ManagedNamespaces.Prune = false
 	survivors = reconciler.finalizeReferences(ctx, noPrune, []swapi.InventoryEntry{namespace}, newAllowAllAccessChecker(noPrune))
+	g.Expect(survivors).To(BeEmpty())
+
+	// Objects taken over by another ArtifactGenerator are skipped without
+	// calling Delete or failing on annotations set under the new owner.
+	foreignClient := fake.NewClientBuilder().
+		WithScheme(NewTestScheme()).
+		WithObjects(
+			&corev1.Namespace{
+				Name: "tenant",
+				Labels: map[string]string{
+					swapi.ArtifactGeneratorLabel: "other-uid",
+				},
+				Annotations: map[string]string{
+					swapi.ExternalFinalizerAnnotation: "self",
+				},
+			},
+			&sourcev1.ExternalArtifact{
+				Name:      "ea",
+				Namespace: "tenant",
+				Labels: map[string]string{
+					swapi.ArtifactGeneratorLabel: "other-uid",
+				},
+			},
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				return forbidden
+			},
+		}).Build()
+	foreignReconciler := &ArtifactGeneratorReconciler{
+		Client:         foreignClient,
+		ControllerName: controllerName,
+		Storage:        testStorage,
+	}
+	survivors = foreignReconciler.finalizeReferences(ctx, obj, []swapi.InventoryEntry{artifact, namespace}, newAllowAllAccessChecker(obj))
 	g.Expect(survivors).To(BeEmpty())
 }
 

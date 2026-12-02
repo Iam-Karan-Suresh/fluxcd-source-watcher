@@ -1057,6 +1057,131 @@ func TestArtifactGeneratorReconciler_ManagedNamespacesTakeover(t *testing.T) {
 	g.Expect(eventsWithReason(getEvents(g, objKey.Name, objKey.Namespace), swapi.OwnershipConflictReason)).To(HaveLen(1))
 }
 
+func TestArtifactGeneratorReconciler_TakeoverPreservesNewOwnerOnCleanup(t *testing.T) {
+	g := NewWithT(t)
+	reconciler := getArtifactGeneratorReconciler()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	srcNS, err := testEnv.CreateNamespace(ctx, "test-takeover-cleanup-src")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	tgtName := fmt.Sprintf("test-takeover-tgt-%s", rand.String(5))
+	fallbackName := fmt.Sprintf("test-takeover-fb-%s", rand.String(5))
+
+	saName := "test-takeover-sa"
+	g.Expect(createServiceAccountRBAC(ctx, saName, srcNS.Name)).To(Succeed())
+	g.Expect(grantNamespaceManagement(ctx, saName, srcNS.Name)).To(Succeed())
+
+	newGen := func(name, nsName, eaName string) (*swapi.ArtifactGenerator, client.ObjectKey) {
+		key := client.ObjectKey{Name: name, Namespace: srcNS.Name}
+		ag := getArtifactGenerator(key)
+		ag.Spec.ServiceAccountName = saName
+		ag.Spec.Sources = ag.Spec.Sources[:1]
+		ag.Spec.ManagedNamespaces = &swapi.ManagedNamespaces{
+			Prune:        true,
+			AllowedNames: []string{"true"},
+		}
+		ag.Spec.OutputArtifacts = []swapi.OutputArtifact{
+			{
+				Name:      eaName,
+				Namespace: nsName,
+				Copy: []swapi.CopyOperation{
+					{From: fmt.Sprintf("@%s-git/**", key.Name), To: "@artifact/"},
+				},
+			},
+		}
+		return ag, key
+	}
+
+	gitFiles := []gotktestsrv.File{
+		{Name: "app.yaml", Body: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: test-config"},
+	}
+
+	// AG-1 creates the shared Namespace and ExternalArtifact.
+	ag1, key1 := newGen("ag-old", tgtName, "shared-app")
+	g.Expect(testClient.Create(ctx, ag1)).To(Succeed())
+	g.Expect(applyGitRepository(key1, "main@sha256:111", gitFiles)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key1})
+	g.Expect(err).ToNot(HaveOccurred())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key1})
+	g.Expect(err).ToNot(HaveOccurred())
+
+	// AG-2 takes over both the Namespace and ExternalArtifact.
+	ag2, key2 := newGen("ag-new", tgtName, "shared-app")
+	g.Expect(testClient.Create(ctx, ag2)).To(Succeed())
+	g.Expect(applyGitRepository(key2, "main@sha256:222", gitFiles)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key2})
+	g.Expect(err).ToNot(HaveOccurred())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key2})
+	g.Expect(err).ToNot(HaveOccurred())
+
+	g.Expect(testClient.Get(ctx, key2, ag2)).To(Succeed())
+
+	// Orphan pruning when AG-1 stops targeting tgtName must preserve AG-2's objects and storage.
+	g.Expect(testClient.Get(ctx, key1, ag1)).To(Succeed())
+	ag1.Spec.OutputArtifacts[0].Namespace = fallbackName
+	ag1.Spec.OutputArtifacts[0].Name = "fallback-app"
+	g.Expect(testClient.Update(ctx, ag1)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key1})
+	g.Expect(err).ToNot(HaveOccurred())
+
+	ns := &corev1.Namespace{}
+	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: tgtName}, ns)).To(Succeed())
+	g.Expect(ns.DeletionTimestamp.IsZero()).To(BeTrue())
+	g.Expect(ns.Labels).To(HaveKeyWithValue(swapi.ArtifactGeneratorLabel, string(ag2.GetUID())))
+
+	ea := &sourcev1.ExternalArtifact{}
+	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: "shared-app", Namespace: tgtName}, ea)).To(Succeed())
+	g.Expect(ea.Labels).To(HaveKeyWithValue(swapi.ArtifactGeneratorLabel, string(ag2.GetUID())))
+
+	stored, err := findArtifactsInStorage(tgtName)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(stored).ToNot(BeEmpty())
+
+	// Deleting AG-1 (with its own fallback resources) and deleting another
+	// generator that previously held tgtName must also preserve AG-2's objects.
+	ag3, key3 := newGen("ag-third", tgtName, "shared-app")
+	g.Expect(testClient.Create(ctx, ag3)).To(Succeed())
+	g.Expect(applyGitRepository(key3, "main@sha256:333", gitFiles)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key3})
+	g.Expect(err).ToNot(HaveOccurred())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key3})
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(testClient.Get(ctx, key3, ag3)).To(Succeed())
+
+	// AG-2 re-takes ownership from AG-3, then AG-3 is deleted.
+	g.Expect(applyGitRepository(key2, "main@sha256:444", gitFiles)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key2})
+	g.Expect(err).ToNot(HaveOccurred())
+
+	g.Expect(testClient.Delete(ctx, ag3)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key3})
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(testClient.Get(ctx, key3, &swapi.ArtifactGenerator{}))).To(BeTrue())
+
+	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: tgtName}, ns)).To(Succeed())
+	g.Expect(ns.DeletionTimestamp.IsZero()).To(BeTrue())
+	g.Expect(ns.Labels).To(HaveKeyWithValue(swapi.ArtifactGeneratorLabel, string(ag2.GetUID())))
+
+	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: "shared-app", Namespace: tgtName}, ea)).To(Succeed())
+	g.Expect(ea.Labels).To(HaveKeyWithValue(swapi.ArtifactGeneratorLabel, string(ag2.GetUID())))
+
+	stored, err = findArtifactsInStorage(tgtName)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(stored).ToNot(BeEmpty())
+
+	// Clean up AG-1 and AG-2.
+	g.Expect(testClient.Delete(ctx, ag1)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key1})
+	g.Expect(err).ToNot(HaveOccurred())
+
+	g.Expect(testClient.Delete(ctx, ag2)).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key2})
+	g.Expect(err).ToNot(HaveOccurred())
+	expectNamespaceDeleted(g, ctx, tgtName)
+}
+
 func TestArtifactGeneratorReconciler_ManagedNamespacesNoPrune(t *testing.T) {
 	g := NewWithT(t)
 	reconciler := getArtifactGeneratorReconciler()
